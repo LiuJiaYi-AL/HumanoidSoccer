@@ -98,8 +98,18 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     agent_cfg: RslRlOnPolicyRunnerCfg = cli_args.parse_rsl_rl_cfg(args_cli.task, args_cli)
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
 
-    env_cfg.viewer.origin_type = None
-    env_cfg.viewer.asset_name = None
+    if env_cfg.scene.num_envs and env_cfg.scene.num_envs > 1:
+        env_cfg.viewer.origin_type = None
+        env_cfg.viewer.asset_name = None
+
+    # Keep training configs' debug_vis on; disable markers only for playback.
+    # Retain green/red target-ball markers used by soccer tasks.
+    if hasattr(env_cfg.scene, "contact_forces"):
+        env_cfg.scene.contact_forces.debug_vis = False
+    if hasattr(env_cfg.scene, "soccer_ball_contact"):
+        env_cfg.scene.soccer_ball_contact.debug_vis = False
+    if hasattr(env_cfg, "commands") and hasattr(env_cfg.commands, "motion"):
+        env_cfg.commands.motion.debug_vis = False
 
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)

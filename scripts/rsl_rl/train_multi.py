@@ -121,6 +121,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     env_cfg.commands.motion.motion_files = motion_files
 
+    # Disable debug visualization markers during (headless) training to avoid
+    # loading remote USD assets (e.g. Isaac/Props/UIElements/frame_prim.usd)
+    # that can fail to download and crash startup.
+    if hasattr(env_cfg.scene, "contact_forces"):
+        env_cfg.scene.contact_forces.debug_vis = False
+    if hasattr(env_cfg.scene, "soccer_ball_contact"):
+        env_cfg.scene.soccer_ball_contact.debug_vis = False
+    if hasattr(env_cfg, "commands") and hasattr(env_cfg.commands, "motion"):
+        env_cfg.commands.motion.debug_vis = False
+
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
     log_root_path = os.path.abspath(log_root_path)
