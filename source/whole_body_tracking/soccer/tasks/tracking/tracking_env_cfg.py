@@ -18,7 +18,7 @@ from isaaclab.terrains import TerrainImporterCfg
 ##
 # Pre-defined configs
 ##
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
 from isaaclab.utils.noise import AdditiveUniformNoiseCfg as Unoise
 
 import soccer.tasks.tracking.mdp as mdp

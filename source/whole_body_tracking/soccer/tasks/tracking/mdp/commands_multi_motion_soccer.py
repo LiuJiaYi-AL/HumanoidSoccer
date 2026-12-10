@@ -13,7 +13,7 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.managers import CommandTerm, CommandTermCfg
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg
 from isaaclab.markers.config import FRAME_MARKER_CFG
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
 from isaaclab.utils.math import (
     quat_apply,
     quat_error_magnitude,
@@ -25,6 +25,7 @@ from isaaclab.utils.math import (
 )
 
 from .kick_detection import KickContactTracker
+from .goal_regions import sample_goalkeeper_region_destination
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedRLEnv
@@ -232,6 +233,8 @@ class MotionCommand(CommandTerm):
         self.target_point_pos = torch.zeros(self.num_envs, 3, dtype=torch.float32, device=self.device)
         self.soccer_ball_pos = torch.zeros_like(self.target_point_pos)
         self.target_destination_pos = torch.zeros_like(self.target_point_pos)
+        # Style id 0..5 when sampling goalkeeper regions; -1 in rectangle mode.
+        self.destination_region_id = torch.full((self.num_envs,), -1, dtype=torch.long, device=self.device)
         # Save initial target position at resample for kick-direction computation.
         self.initial_target_point_pos = torch.zeros_like(self.target_point_pos)
         
@@ -245,11 +248,20 @@ class MotionCommand(CommandTerm):
         
         # Height for target_destination.
         self.destination_height = 0.11
-        
-        # target_destination generation parameters (world-frame based).
+
+        # Destination sampling parameters (config-driven; rectangle mode keeps
+        # the legacy defaults below for backward compatibility).
         self.destination_center = torch.tensor([0.0, -5.0, self.destination_height], device=self.device)  # Rectangle center (x, y, z).
         self.destination_length = 1.0  # Rectangle length (x-axis).
         self.destination_width = 0.5  # Rectangle width (y-axis).
+        self.destination_sample_mode = str(self.cfg.destination_sample_mode).lower()
+        self.destination_region_set = str(self.cfg.destination_region_set).lower()
+        self.destination_depth = float(self.cfg.destination_depth)
+        self.destination_depth_jitter = float(self.cfg.destination_depth_jitter)
+        self.destination_flip_lateral = bool(self.cfg.destination_flip_lateral)
+        self.destination_center_jitter = float(getattr(self.cfg, "destination_center_jitter", 0.0))
+        style_ids = getattr(self.cfg, "destination_style_ids", None)
+        self.destination_style_ids = tuple(int(s) for s in style_ids) if style_ids is not None else None
         
         self.curve_radius_offset = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self._radius_offset_min = None
@@ -265,6 +277,13 @@ class MotionCommand(CommandTerm):
             self._radius_offset_max = value
         self._target_arc_angle = float(curve_cfg.get("arc_angle", math.pi / 18.0))
         self._target_height = float(curve_cfg.get("height", 0.11))
+
+        # Per-motion ball placement: xy of the kicking foot at its contact frame
+        # (frame where the foot is near ball height AND moving fastest). The original
+        # heuristic placed the ball at the torso's final frame, which for motions that
+        # keep moving after the kick leaves the ball ~0.5m away from the fast swing.
+        self._kick_contact_pos = self._compute_kick_contact_positions()
+
         marker_cfg = cfg.target_point_marker_cfg
         self.target_point_marker = VisualizationMarkers(marker_cfg) if marker_cfg is not None else None
         dest_marker_cfg = getattr(cfg, "target_destination_marker_cfg", None)
@@ -275,6 +294,7 @@ class MotionCommand(CommandTerm):
         self._compute_soccer_ball_positions(all_env_ids)
         self._update_soccer_ball(all_env_ids)
         self._update_target_points(all_env_ids)
+        self._update_destination_points(all_env_ids)
 
     @property
     def command(self) -> torch.Tensor:
@@ -527,6 +547,59 @@ class MotionCommand(CommandTerm):
         self.time_steps[env_ids] = (time_phase * (self.motion_length[env_ids].float() - 1)).long()
         
 
+    def _compute_kick_contact_positions(self) -> torch.Tensor:
+        """Per-motion xy where the ball should be placed: the kicking foot's xy at the
+        frame where the foot sweeps through the ball's height during its fast forward
+        swing (the strike frame), not the max-speed frame (which is too early / too far
+        back, since the foot is still above the ball there). Falls back to the torso's
+        last-frame xy when the kick leg is unknown.
+        """
+        ball_height = float(self._target_height)
+        num_files = self.motion.num_files
+        contact_pos = torch.zeros((num_files, 2), device=self.device, dtype=torch.float32)
+        for m_idx in range(num_files):
+            motion_len = int(self.motion.file_lengths[m_idx].item())
+            label = self.motion_kick_leg_names[m_idx] if m_idx < len(self.motion_kick_leg_names) else "unknown"
+            placed = False
+            if label in ("left", "right"):
+                foot_name = f"{label}_ankle_roll_link"
+                if foot_name in self.cfg.body_names:
+                    foot_idx = self.cfg.body_names.index(foot_name)
+                    foot_pos = self.motion.body_pos_w[m_idx, :motion_len, foot_idx]   # [T, 3]
+                    foot_vel = self.motion.body_lin_vel_w[m_idx, :motion_len, foot_idx]
+                    foot_z = foot_pos[:, 2]
+                    foot_speed_xy = torch.norm(foot_vel[:, :2], dim=-1)
+                    # The strike frame is where the foot reaches its lowest point during
+                    # the fast forward swing: the foot sweeps through the ball (resting on
+                    # the ground) when it is at ball height and still moving fast forward.
+                    # Using max-speed-among-z<=2r picks a frame where the foot is still
+                    # above the ball, placing the ball too far back.
+                    if foot_speed_xy.numel() > 0 and float(foot_speed_xy.max()) > 1e-6:
+                        fast_thresh = 0.5 * float(foot_speed_xy.max())
+                        fast_mask = foot_speed_xy > fast_thresh
+                        if torch.any(fast_mask):
+                            # Lowest foot z during the fast swing = where the foot meets
+                            # the ball on the ground.
+                            z_in_fast = torch.where(fast_mask, foot_z, torch.full_like(foot_z, float("inf")))
+                            best = int(z_in_fast.argmin())
+                            strike_xy = foot_pos[best, :2].clone()
+                            # Nudge the ball further along the swing direction so the
+                            # foot meets it with the toe/instep, not the ankle origin.
+                            fwd = self.cfg.ball_forward_offset
+                            if fwd > 0.0:
+                                vxy = foot_vel[best, :2]
+                                vn = torch.norm(vxy)
+                                if float(vn) > 1e-6:
+                                    strike_xy = strike_xy + fwd * (vxy / vn)
+                            contact_pos[m_idx] = strike_xy
+                            placed = True
+            if not placed:
+                last_anchor = self.motion.get_last_frame_anchor_pos(
+                    m_idx, self.motion_anchor_body_index, motion_len
+                )
+                contact_pos[m_idx] = last_anchor[:2]
+        return contact_pos
+
     def _compute_soccer_ball_positions(self, env_ids: Sequence[int] | torch.Tensor):
         if isinstance(env_ids, torch.Tensor):
             ids = env_ids.to(self.device, dtype=torch.long)
@@ -538,34 +611,49 @@ class MotionCommand(CommandTerm):
 
         arc_limit = float(self._target_arc_angle)
         base_height = float(self._target_height)
+        fixed_xy = self.cfg.ball_fixed_local_xy
+        fixed_offset = None
+        if fixed_xy is not None:
+            fixed_offset = torch.tensor(
+                [float(fixed_xy[0]), float(fixed_xy[1])],
+                device=self.device,
+                dtype=self.soccer_ball_pos.dtype,
+            )
 
         for env_id in ids:
             motion_idx = int(self.motion_idx[env_id].item())
             motion_len = max(1, int(self.motion_length[env_id].item()))
 
             first_anchor = self.motion.get_first_frame_anchor_pos(motion_idx, self.motion_anchor_body_index,)
-            last_anchor = self.motion.get_last_frame_anchor_pos(motion_idx, self.motion_anchor_body_index, motion_len,)
 
-            radius_vec = last_anchor[:2] - first_anchor[:2]
-            radius_sq = torch.dot(radius_vec, radius_vec)
-            target_xy = last_anchor[:2]
-
-            radius = torch.sqrt(radius_sq) if float(radius_sq) > 1e-12 else torch.tensor(0.0, device=self.device)
-            if float(radius_sq) > 1e-12:
-                base_direction = radius_vec / radius
+            if fixed_offset is not None:
+                # Fixed placement relative to the robot start (first-frame anchor):
+                # always the same local offset, no arc/radius jitter.
+                target_xy = first_anchor[:2] + fixed_offset
             else:
-                base_direction = torch.tensor([1.0, 0.0], device=self.device)
+                # Ball center: kicking foot's contact position (precomputed) instead of the
+                # torso's final frame, so the fast swing meets the ball instead of empty air.
+                kick_contact = self._kick_contact_pos[motion_idx]
 
-            if arc_limit > 0.0 and float(radius_sq) > 1e-12:
-                base_angle = torch.atan2(radius_vec[1], radius_vec[0])
-                angle_offset = sample_uniform(-arc_limit, arc_limit, (1,), device=self.device).squeeze(0)
-                new_angle = base_angle + angle_offset
-                direction = torch.stack((torch.cos(new_angle), torch.sin(new_angle)))
-            else:
-                direction = base_direction
+                radius_vec = kick_contact[:2] - first_anchor[:2]
+                radius_sq = torch.dot(radius_vec, radius_vec)
 
-            radius = torch.clamp(radius + self.curve_radius_offset[env_id], min=0.0)
-            target_xy = first_anchor[:2] + radius * direction
+                radius = torch.sqrt(radius_sq) if float(radius_sq) > 1e-12 else torch.tensor(0.0, device=self.device)
+                if float(radius_sq) > 1e-12:
+                    base_direction = radius_vec / radius
+                else:
+                    base_direction = torch.tensor([1.0, 0.0], device=self.device)
+
+                if arc_limit > 0.0 and float(radius_sq) > 1e-12:
+                    base_angle = torch.atan2(radius_vec[1], radius_vec[0])
+                    angle_offset = sample_uniform(-arc_limit, arc_limit, (1,), device=self.device).squeeze(0)
+                    new_angle = base_angle + angle_offset
+                    direction = torch.stack((torch.cos(new_angle), torch.sin(new_angle)))
+                else:
+                    direction = base_direction
+
+                radius = torch.clamp(radius + self.curve_radius_offset[env_id], min=0.0)
+                target_xy = first_anchor[:2] + radius * direction
 
             ball_pos = self.soccer_ball_pos.new_empty(3)
             ball_pos[:2] = target_xy
@@ -616,13 +704,28 @@ class MotionCommand(CommandTerm):
         ids = self._to_env_id_tensor(env_ids)
         if ids.numel() == 0:
             return
-        
-        # Generate target_destination in world coordinates.
-        # Sample destination uniformly within the rectangle.
-        rand_x = (torch.rand(ids.numel(), device=self.device) - 0.5) * self.destination_length
-        rand_y = (torch.rand(ids.numel(), device=self.device) - 0.5) * self.destination_width
-        destination = self.destination_center.expand(ids.numel(), -1) + torch.stack([rand_x, rand_y, torch.zeros_like(rand_x)], dim=1)
+
+        if self.destination_sample_mode == "goalkeeper_regions":
+            destination, region_ids = sample_goalkeeper_region_destination(
+                ids,
+                region_set=self.destination_region_set,
+                depth=self.destination_depth,
+                depth_jitter=self.destination_depth_jitter,
+                flip_lateral=self.destination_flip_lateral,
+                device=self.device,
+                jitter_scale=self.destination_center_jitter,
+                style_ids=self.destination_style_ids,
+            )
+        else:
+            # Legacy uniform rectangle sampling.
+            rand_x = (torch.rand(ids.numel(), device=self.device) - 0.5) * self.destination_length
+            rand_y = (torch.rand(ids.numel(), device=self.device) - 0.5) * self.destination_width
+            destination = self.destination_center.expand(ids.numel(), -1) + torch.stack(
+                [rand_x, rand_y, torch.zeros_like(rand_x)], dim=1
+            )
+            region_ids = torch.full((ids.numel(),), -1, dtype=torch.long, device=self.device)
         self.target_destination_pos[ids] = destination
+        self.destination_region_id[ids] = region_ids
 
         if self.target_destination_marker is not None:
             env_origins = getattr(self._env.scene, "env_origins", None)
@@ -860,6 +963,35 @@ class MotionCommandCfg(CommandTermCfg):
     target_destination_marker_cfg: VisualizationMarkersCfg | None = None
     # Offset configuration for arc distribution and destination height.
     curve_offset_range: dict[str, float | tuple[float, float]] | None = None
+
+    # --- Destination (post-kick target) sampling ---------------------------
+    # "rectangle": legacy uniform rectangle (destination_center/length/width).
+    # "goalkeeper_regions": aim at the 6 keeper catch-window centers (lateral=x,
+    # height=z) so replayed balls land in a style window instead of being dropped.
+    destination_sample_mode: str = "goalkeeper_regions"
+    destination_region_set: str = "train"  # "train" (replay windows) or "eval"
+    destination_depth: float = -5.0  # keeper-plane / goal-line depth along y (kicker faces -y)
+    destination_depth_jitter: float = 0.0  # half-range of uniform jitter on depth (y)
+    destination_flip_lateral: bool = False  # mirror lateral (x) axis
+    # Fraction of half a window used as triangular jitter on the commanded
+    # aim point. Default 0 aims at the exact style center (replay still
+    # accepts ~half a window of landing error). 1.0 ≈ ±0.4~0.5 m lateral.
+    destination_center_jitter: float = 0.0
+    # Optional whitelist of style ids 0..5. None = sample all six uniformly.
+    # Example curriculum: (0, 1, 4, 5) = hand + step, omit jump until later.
+    destination_style_ids: tuple[int, ...] | None = None
+
+    # Extra forward offset (m) applied along the kicking foot's horizontal swing
+    # direction at the strike frame. >0 places the ball further along the kick
+    # direction so the foot meets the ball with its toe/instep instead of the
+    # ankle link origin. ~0.15 accounts for toe extent + part of ball radius.
+    ball_forward_offset: float = 0.0
+
+    # If set, place the ball at this fixed env-local (x, y) relative to the
+    # first-frame anchor (robot start) every reset, ignoring kick-contact and
+    # curve_offset_range jitter. Kicker faces -y, so (0, -1) is 1 m directly
+    # in front. None keeps the kick-contact + arc/radius sampling path.
+    ball_fixed_local_xy: tuple[float, float] | None = None
     
     # Initial soccer-ball velocity configuration.
     enable_soccer_ball_init_vel: bool = False

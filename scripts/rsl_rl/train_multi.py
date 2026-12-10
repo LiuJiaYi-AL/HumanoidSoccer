@@ -27,6 +27,58 @@ parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy 
 parser.add_argument("--registry_name", type=str, required=False, help="The name of the wand registry.")
 parser.add_argument("--motion_path", type=str, required=True, help="The path to the motion file or directory containing motion files.")
 
+# Destination (post-kick target) sampling overrides. Default is the 6 keeper
+# catch-window centers (goalkeeper_regions). Pass rectangle to restore the
+# legacy single-point aim.
+parser.add_argument(
+    "--destination_sample_mode",
+    type=str,
+    default=None,
+    choices=("rectangle", "goalkeeper_regions"),
+    help="Override target-destination sampling: goalkeeper_regions (6 catch windows) or rectangle (legacy).",
+)
+parser.add_argument(
+    "--destination_region_set",
+    type=str,
+    default=None,
+    choices=("train", "eval"),
+    help="Which goalkeeper range set to use: train (replay windows) or eval (evalw/evalh).",
+)
+parser.add_argument(
+    "--destination_depth",
+    type=float,
+    default=None,
+    help="Keeper-plane / goal-line depth along y in the training env frame (default -5.0).",
+)
+parser.add_argument(
+    "--destination_depth_jitter",
+    type=float,
+    default=None,
+    help="Half-range of uniform jitter applied to the goal-line depth y (default 0.0).",
+)
+parser.add_argument(
+    "--destination_center_jitter",
+    type=float,
+    default=None,
+    help="Fraction of half a window used as jitter on the commanded catch-window center (default 0 = exact center).",
+)
+parser.add_argument(
+    "--destination_flip_lateral",
+    action="store_true",
+    default=False,
+    help="Mirror the lateral (x) axis when sampling goalkeeper regions.",
+)
+parser.add_argument(
+    "--reset_learning_rate",
+    action="store_true",
+    default=False,
+    help=(
+        "After resume, set the PPO learning rate back to the config value "
+        "(1e-3) instead of keeping the checkpoint's adaptive LR. Use when the "
+        "task changed (new depth, new rewards); skip when continuing the same task."
+    ),
+)
+
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -121,6 +173,30 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
 
     env_cfg.commands.motion.motion_files = motion_files
 
+    # Apply destination-sampling overrides from the CLI.
+    motion_cfg = env_cfg.commands.motion
+    if args_cli.destination_sample_mode is not None:
+        motion_cfg.destination_sample_mode = args_cli.destination_sample_mode
+    if args_cli.destination_region_set is not None:
+        motion_cfg.destination_region_set = args_cli.destination_region_set
+    if args_cli.destination_depth is not None:
+        motion_cfg.destination_depth = args_cli.destination_depth
+    if args_cli.destination_depth_jitter is not None:
+        motion_cfg.destination_depth_jitter = args_cli.destination_depth_jitter
+    if args_cli.destination_center_jitter is not None:
+        motion_cfg.destination_center_jitter = args_cli.destination_center_jitter
+    if args_cli.destination_flip_lateral:
+        motion_cfg.destination_flip_lateral = True
+    print(
+        "[INFO] Destination sampling: "
+        f"mode={motion_cfg.destination_sample_mode} "
+        f"region_set={motion_cfg.destination_region_set} "
+        f"depth={motion_cfg.destination_depth} "
+        f"depth_jitter={motion_cfg.destination_depth_jitter} "
+        f"center_jitter={getattr(motion_cfg, 'destination_center_jitter', 0.0)} "
+        f"flip_lateral={motion_cfg.destination_flip_lateral}"
+    )
+
     # Disable debug visualization markers during (headless) training to avoid
     # loading remote USD assets (e.g. Isaac/Props/UIElements/frame_prim.usd)
     # that can fail to download and crash startup.
@@ -175,6 +251,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         print(f"[INFO]: Loading model checkpoint from: {resume_path}")
         # load previously trained model
         runner.load(resume_path)
+        if args_cli.reset_learning_rate:
+            lr = float(agent_cfg.algorithm.learning_rate)
+            runner.alg.learning_rate = lr
+            for param_group in runner.alg.optimizer.param_groups:
+                param_group["lr"] = lr
+            print(f"[INFO] Reset PPO learning rate to {lr} after loading checkpoint")
 
     # dump the configuration into log-directory
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)

@@ -61,3 +61,6 @@ motion-data/
 *_backup.*
 *_old.*
 *copy*
+
+# MuJoCo runtime log
+MUJOCO_LOG.TXT

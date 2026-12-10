@@ -222,7 +222,7 @@ class KickContactTracker:
 
     def _reset_reward_timers(self, resample_flags: torch.Tensor):
         """Reset reward timer states for environments that have been resampled."""
-        timer_suffixes = ["dir_align_timer", "dir_align_prev", "speed_timer", "speed_prev", "z_speed_timer", "z_speed_prev"]
+        timer_suffixes = ["dir_align_timer", "dir_align_prev", "speed_timer", "speed_prev", "z_speed_timer", "z_speed_prev", "z_dir_align_timer", "z_speed_reward_timer"]
         for suffix in timer_suffixes:
             timer_name = f"_{self._state_prefix}_{suffix}"
             timer = getattr(self._env, timer_name, None)

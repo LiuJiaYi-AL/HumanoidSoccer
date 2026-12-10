@@ -22,6 +22,9 @@ from .observations import build_observation
 from .policy import PolicyBank, parse_metadata_array
 from .scene import MujocoSoccer
 from .schemas import ExperimentConfig, MotionClip, SpawnState, TrialResult
+from .goal_regions import sample_goal_local_xyz
+from .recorder import VideoRecorder
+from pathlib import Path
 
 
 def sample_ball_local_xy(cfg: ExperimentConfig, rng: np.random.Generator) -> np.ndarray:
@@ -32,6 +35,25 @@ def sample_ball_local_xy(cfg: ExperimentConfig, rng: np.random.Generator) -> np.
         ],
         dtype=np.float64,
     )
+
+
+def _sample_goal_local(cfg: ExperimentConfig, rng: np.random.Generator) -> tuple[np.ndarray, int]:
+    """Pick this trial's goal point in the kicker robot-local frame.
+
+    ``fixed`` mode reuses the legacy 2D ``cfg.goal`` (z=0). ``regions`` mode
+    aims at one of the 6 keeper catch-window centers
+    while keeping x at ``cfg.goal[0]`` (the kicker-to-keeper-plane distance).
+    """
+    if cfg.goal_sample_mode == "regions":
+        return sample_goal_local_xyz(
+            goal_x=cfg.goal[0],
+            region_set=cfg.goal_region_set,
+            rng=rng,
+            flip_y=cfg.goal_region_flip_y,
+            jitter_scale=cfg.goal_region_jitter,
+            region_choices=cfg.goal_region_choices,
+        )
+    return np.array([cfg.goal[0], cfg.goal[1], 0.0], dtype=np.float64), -1
 
 
 def _finite_difference(values: np.ndarray, delta: float) -> np.ndarray:
@@ -98,13 +120,28 @@ def resolve_goal(
     cfg: ExperimentConfig,
     robot_xy: np.ndarray,
     initial_quat: np.ndarray,
+    goal_local_xyz: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve the world-frame goal point and its outward normal.
+
+    ``goal_local_xyz`` (length-3 robot-local [x, y, z]) overrides ``cfg.goal``;
+    when it is ``None`` the legacy 2D ``cfg.goal`` (x, y) is used with z=0. This
+    keeps backward compatibility for ``--goal-sample-mode fixed``.
+    """
+    if goal_local_xyz is None:
+        local_xy = np.array([cfg.goal[0], cfg.goal[1], 0.0], dtype=np.float64)
+    else:
+        local_xy = np.asarray(goal_local_xyz, dtype=np.float64).reshape(3)
+
     if cfg.goal_frame == "robot":
-        goal_offset_world = quat_apply(initial_quat, np.array([cfg.goal[0], cfg.goal[1], 0.0], dtype=np.float64))
-        goal_world = np.array([robot_xy[0] + goal_offset_world[0], robot_xy[1] + goal_offset_world[1], BALL_RADIUS])
+        goal_offset_world = quat_apply(initial_quat, local_xy)
+        goal_world = np.array(
+            [robot_xy[0] + goal_offset_world[0], robot_xy[1] + goal_offset_world[1], max(goal_offset_world[2], BALL_RADIUS)],
+            dtype=np.float64,
+        )
         goal_normal = quat_apply(initial_quat, np.array([1.0, 0.0, 0.0], dtype=np.float64))[:2]
     else:
-        goal_world = np.array([cfg.goal[0], cfg.goal[1], BALL_RADIUS], dtype=np.float64)
+        goal_world = np.array([local_xy[0], local_xy[1], max(local_xy[2], BALL_RADIUS)], dtype=np.float64)
         goal_normal = goal_world[:2] - robot_xy
 
     goal_normal_norm = np.linalg.norm(goal_normal)
@@ -146,7 +183,8 @@ def sample_non_overlapping_spawn(
         initial_quat = normalize_quat(motion.body_quat_w[0, 0].astype(np.float64))
         ball_world_xy = robot_xy + quat_apply(initial_quat, np.array([ball_local_xy[0], ball_local_xy[1], 0.0]))[:2]
         ball_world = np.array([ball_world_xy[0], ball_world_xy[1], BALL_RADIUS], dtype=np.float64)
-        goal_world, goal_normal = resolve_goal(cfg, robot_xy, initial_quat)
+        goal_local_xyz, goal_region = _sample_goal_local(cfg, rng)
+        goal_world, goal_normal = resolve_goal(cfg, robot_xy, initial_quat, goal_local_xyz)
         ball_vel_world = sample_ball_velocity(cfg, rng, initial_quat)
         translation = env.reset(motion, robot_xy, ball_world, ball_vel_world)
         env.set_goal_marker(goal_world, goal_normal)
@@ -159,6 +197,7 @@ def sample_non_overlapping_spawn(
                 ball_vel_world=ball_vel_world,
                 goal_world=goal_world,
                 goal_normal=goal_normal,
+                goal_region=goal_region,
                 motion=motion,
                 motion_error=motion_error,
                 translation=translation,
@@ -211,12 +250,35 @@ def run_trial(
     had_ball_contact = False
     prev_ball = env.ball_pos.copy()
 
+    # Per-frame ball trajectory buffers (world frame), one entry per control step.
+    ball_pos_traj: list[np.ndarray] = []
+    ball_vel_traj: list[np.ndarray] = []
+    time_traj: list[float] = []
+    crossing_xyz: np.ndarray | None = None
+    crossing_time: float = math.nan
+
     owns_viewer = False
     if cfg.render and viewer is None:
         from mujoco import viewer as mujoco_viewer
 
         viewer = mujoco_viewer.launch_passive(env.model, env.data)
         owns_viewer = True
+
+    recorder = None
+    if cfg.record:
+        # Per-trial mp4 path: if cfg.record is a directory, write <dir>/trial_XXXX.mp4;
+        # if it's a file path, insert the trial index before the suffix.
+        rec_path = Path(cfg.record)
+        if rec_path.suffix.lower() == ".mp4":
+            rec_path = rec_path.with_name(f"{rec_path.stem}_trial{trial_idx:04d}.mp4")
+        else:
+            rec_path = rec_path / f"trial_{trial_idx:04d}.mp4"
+        recorder = VideoRecorder(
+            env.model, env.data, rec_path,
+            fps=cfg.record_fps, width=cfg.record_width, height=cfg.record_height,
+        )
+        # Capture the initial spawn frame (shows ball + goal marker placement).
+        recorder.capture_frame()
 
     try:
         for control_step in range(control_steps):
@@ -244,11 +306,26 @@ def run_trial(
                 curr_ball = env.ball_pos.copy()
                 if not success and goal_crossed(prev_ball, curr_ball, spawn.goal_world, spawn.goal_normal, cfg.goal_width):
                     success = True
+                    # Capture the interpolated crossing point + time at the keeper plane.
+                    prev_rel = prev_ball[:2] - spawn.goal_world[:2]
+                    curr_rel = curr_ball[:2] - spawn.goal_world[:2]
+                    prev_s = float(np.dot(prev_rel, spawn.goal_normal))
+                    curr_s = float(np.dot(curr_rel, spawn.goal_normal))
+                    denom = prev_s - curr_s
+                    alpha = 1.0 if abs(denom) < 1.0e-9 else prev_s / denom
+                    alpha = float(np.clip(alpha, 0.0, 1.0))
+                    crossing_xy = prev_ball[:2] + alpha * (curr_ball[:2] - prev_ball[:2])
+                    crossing_z = prev_ball[2] + alpha * (curr_ball[2] - prev_ball[2])
+                    crossing_xyz = np.array([crossing_xy[0], crossing_xy[1], crossing_z], dtype=np.float64)
+                    crossing_time = float(env.data.time)
                 if env.has_ball_foot_contact():
                     had_ball_contact = True
                     if math.isnan(first_contact_time):
                         first_contact_time = float(env.data.time)
                 prev_ball = curr_ball
+
+            if recorder is not None:
+                recorder.capture_frame()
 
             if viewer is not None:
                 viewer.sync()
@@ -275,9 +352,43 @@ def run_trial(
                 if ball_speed > cfg.ball_speed_threshold and desired_norm > 1.0e-9:
                     cos_angle = float(np.dot(ball_vel[:2], desired) / (ball_speed * desired_norm))
                     best_alignment_angle = math.acos(np.clip(cos_angle, -1.0, 1.0))
+
+            # Record ball state at control-step resolution (world frame).
+            ball_pos_traj.append(env.ball_pos.copy())
+            ball_vel_traj.append(env.ball_vel.copy())
+            time_traj.append(float(env.data.time))
     finally:
         if owns_viewer and viewer is not None:
             viewer.close()
+        if recorder is not None:
+            recorder.close()
+            print(f"[INFO] Recorded trial {trial_idx} to {recorder.path}")
+
+    # Save per-frame ball trajectory + metadata for keeper replay/training.
+    if cfg.trajectory_dir is not None:
+        cfg.trajectory_dir.mkdir(parents=True, exist_ok=True)
+        traj_path = cfg.trajectory_dir / f"trial_{trial_idx:04d}.npz"
+        np.savez(
+            traj_path,
+            time=np.asarray(time_traj, dtype=np.float64),
+            ball_pos=np.stack(ball_pos_traj, axis=0) if ball_pos_traj else np.zeros((0, 3)),
+            ball_vel=np.stack(ball_vel_traj, axis=0) if ball_vel_traj else np.zeros((0, 3)),
+            goal_world=spawn.goal_world,
+            goal_normal=spawn.goal_normal,
+            goal_region=np.array(int(spawn.goal_region), dtype=np.int64),
+            motion=np.array(motion.name),
+            kick_leg=np.array(motion.kick_leg if motion.kick_leg is not None else ""),
+            robot_xy=spawn.robot_xy,
+            ball_world_spawn=spawn.ball_world,
+            ball_vel_world_spawn=spawn.ball_vel_world,
+            success=np.array(bool(success)),
+            first_contact_time=np.array(float(first_contact_time)),
+            crossing_xyz=(crossing_xyz if crossing_xyz is not None else np.full(3, np.nan)),
+            crossing_time=np.array(float(crossing_time)),
+            control_dt=np.array(float(cfg.control_dt)),
+            sim_dt=np.array(float(env.dt)),
+            goal_width=np.array(float(cfg.goal_width)),
+        )
 
     final_ball = env.ball_pos
     baseline_metrics = eval_baseline_metrics(
@@ -300,6 +411,8 @@ def run_trial(
         ball_y=float(spawn.ball_world[1]),
         goal_x=float(spawn.goal_world[0]),
         goal_y=float(spawn.goal_world[1]),
+        goal_z=float(spawn.goal_world[2]),
+        goal_region=int(spawn.goal_region),
         selected_motion_error=float(spawn.motion_error),
         spawn_attempts=spawn.attempts,
         success=success,

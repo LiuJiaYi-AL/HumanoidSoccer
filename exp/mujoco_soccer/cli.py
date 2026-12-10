@@ -47,6 +47,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Goal center. Interpreted in robot local frame unless --goal-frame world is used.",
     )
     parser.add_argument("--goal-width", "--goal-length", type=float, default=2.0, help="Goal mouth width.")
+    parser.add_argument(
+        "--goal-sample-mode",
+        choices=("fixed", "regions"),
+        default="regions",
+        help=(
+            "regions: aim at one of the 6 keeper catch-window centers each trial "
+            "(x stays at --goal X). fixed: use --goal as a single 2D target."
+        ),
+    )
+    parser.add_argument(
+        "--goal-region-set",
+        choices=("train", "eval"),
+        default="train",
+        help="Which goalkeeper range set to sample from: train (replay windows) or eval (evalw/evalh).",
+    )
+    parser.add_argument(
+        "--goal-region-jitter",
+        type=float,
+        default=0.0,
+        help="Fraction of half a window used as jitter on the commanded catch-window center (default 0 = exact center).",
+    )
+    parser.add_argument(
+        "--goal-region-flip-y",
+        action="store_true",
+        default=False,
+        help="Negate the sampled region y to mirror left/right (kicker vs keeper convention).",
+    )
+    parser.add_argument(
+        "--goal-region-choices",
+        type=str,
+        default=None,
+        help="Comma-separated subset of region ids to sample from (e.g. '0,1' for hand-only serves). Default: all 6.",
+    )
     parser.add_argument("--enable-ball-vel", action="store_true", default=False, help="Enable randomized initial ball velocity.")
     parser.add_argument(
         "--ball-speed-range",
@@ -110,6 +143,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=128,
         help="Maximum resampling attempts used to avoid initial ball-robot overlap.",
     )
+    parser.add_argument(
+        "--record",
+        type=str,
+        default=None,
+        help="Record an mp4 video to this path (offscreen MuJoCo rendering, no RTX needed).",
+    )
+    parser.add_argument("--record-fps", type=float, default=30.0, help="Output video fps.")
+    parser.add_argument("--record-width", type=int, default=960, help="Output video width (px).")
+    parser.add_argument("--record-height", type=int, default=540, help="Output video height (px).")
+    parser.add_argument(
+        "--record-trajectories",
+        action="store_true",
+        default=False,
+        help="Save per-frame ball trajectories (pos, vel, time) + metadata to <output-dir>/trajectories/trial_XXXX.npz for keeper replay/training.",
+    )
     return parser
 
 
@@ -138,6 +186,23 @@ def config_from_args(args: argparse.Namespace) -> ExperimentConfig:
         output_dir = DEFAULT_OUTPUT_ROOT / f"{timestamp}_{safe_name or 'experiment'}"
     else:
         output_dir = DEFAULT_OUTPUT_ROOT / timestamp
+
+    # Parse optional region subset, e.g. "0,1" -> (0, 1).
+    region_choices: tuple[int, ...] | None = None
+    if args.goal_region_choices is not None:
+        parts = [p.strip() for p in args.goal_region_choices.split(",") if p.strip() != ""]
+        if not parts:
+            raise ValueError("--goal-region-choices must list at least one region id (0..5)")
+        try:
+            region_choices = tuple(int(p) for p in parts)
+        except ValueError as exc:
+            raise ValueError(f"--goal-region-choices must be comma-separated ints (0..5): got {args.goal_region_choices!r}") from exc
+        bad = [c for c in region_choices if not 0 <= c <= 5]
+        if bad:
+            raise ValueError(f"--goal-region-choices out of range 0..5: {bad}")
+
+    trajectory_dir = (output_dir.resolve() / "trajectories") if args.record_trajectories else None
+
     return ExperimentConfig(
         experiment_name=experiment_name,
         num_trials=args.num_trials,
@@ -146,6 +211,11 @@ def config_from_args(args: argparse.Namespace) -> ExperimentConfig:
         ball_lateral_range=parse_range(args.ball_lateral_range, "--ball-lateral-range"),
         goal=(float(args.goal[0]), float(args.goal[1])),
         goal_width=float(args.goal_width),
+        goal_sample_mode=args.goal_sample_mode,
+        goal_region_set=args.goal_region_set,
+        goal_region_jitter=float(args.goal_region_jitter),
+        goal_region_flip_y=bool(args.goal_region_flip_y),
+        goal_region_choices=region_choices,
         enable_ball_vel=bool(args.enable_ball_vel),
         ball_speed_range=ball_speed_range,
         motion_path=args.motion_path.resolve(),
@@ -164,6 +234,11 @@ def config_from_args(args: argparse.Namespace) -> ExperimentConfig:
         rnn_num_layers=int(args.rnn_num_layers),
         rnn_hidden_dim=int(args.rnn_hidden_dim),
         ball_spawn_max_attempts=int(args.ball_spawn_max_attempts),
+        record=args.record,
+        record_fps=float(args.record_fps),
+        record_width=int(args.record_width),
+        record_height=int(args.record_height),
+        trajectory_dir=trajectory_dir,
     )
 
 
@@ -205,7 +280,8 @@ def main() -> None:
                 "[TRIAL {trial:04d}] motion={motion} success={success} "
                 "spawn_attempts={spawn_attempts} E_gmpjpe={E_gmpjpe:.2f} E_mpjpe={E_mpjpe:.2f} "
                 "E_vel={E_vel:.2f} E_acc={E_acc:.2f} "
-                "angle_rad={angle:.4f} max_ball_speed={speed:.3f}".format(
+                "angle_rad={angle:.4f} max_ball_speed={speed:.3f} "
+                "goal_region={region} goal_xyz=({gx:.2f},{gy:.2f},{gz:.2f})".format(
                     trial=trial,
                     motion=result.motion,
                     success=int(result.success),
@@ -216,6 +292,10 @@ def main() -> None:
                     E_acc=result.E_acc,
                     angle=result.ball_vel_dir_alignment_angle,
                     speed=result.max_ball_speed,
+                    region=result.goal_region,
+                    gx=result.goal_x,
+                    gy=result.goal_y,
+                    gz=result.goal_z,
                 )
             )
 

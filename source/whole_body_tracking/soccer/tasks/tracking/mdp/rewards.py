@@ -8,6 +8,16 @@ from isaaclab.sensors import ContactSensor
 from isaaclab.utils.math import quat_error_magnitude, quat_apply, quat_inv, quat_apply_inverse
 
 from soccer.tasks.tracking.mdp.commands_multi_motion_soccer import MotionCommand
+from soccer.tasks.tracking.mdp.goal_regions import (
+    DEFAULT_HEIGHT_STD_HAND,
+    DEFAULT_HEIGHT_STD_JUMP,
+    DEFAULT_HEIGHT_STD_STEP,
+    DEFAULT_LATERAL_STD,
+    LOFT_FAMILY_STEP,
+    region_height_bounds,
+    resolve_loft_family,
+    style_height_std,
+)
 from soccer.tasks.tracking.mdp.observations import get_target_point_world
 from soccer.tasks.tracking.mdp.kick_detection import KickContactTracker
 
@@ -467,6 +477,162 @@ def ball_speed_reward(env: ManagerBasedRLEnv, command_name: str, std: float, vel
     # print("ball_speed_reward:", reward)
     return reward
 
+
+GRAVITY_Z = 9.81
+
+
+def _open_correct_foot_timer(
+    env: ManagerBasedRLEnv,
+    command: MotionCommand,
+    timer_name: str,
+    ball_sensor_name: str,
+    horizontal_force_threshold: float,
+    foot_cfg: SceneEntityCfg | None,
+    window_steps: int = 5,
+) -> torch.Tensor:
+    """Return a per-env countdown that opens on expected-foot contact."""
+    timer = getattr(env, timer_name, None)
+    if timer is None or timer.shape[0] != env.num_envs:
+        timer = torch.zeros(env.num_envs, dtype=torch.int32, device=env.device)
+    else:
+        timer = timer.to(device=env.device, dtype=torch.int32)
+
+    tracker = _get_kick_tracker(command)
+    event = tracker.detect(command, ball_sensor_name, horizontal_force_threshold)
+    if torch.any(event.new_contact) and foot_cfg is not None:
+        foot_info = tracker.resolve_contact_foot(command, foot_cfg, event.new_contact)
+        if foot_info.env_ids.numel() > 0:
+            valid_expectation = foot_info.expected >= 0
+            correct_foot = (foot_info.sides == foot_info.expected) & valid_expectation
+            correct_env_ids = foot_info.env_ids[correct_foot]
+            if correct_env_ids.numel() > 0:
+                timer[correct_env_ids] = int(window_steps)
+    return timer
+
+
+def _command_region_ids(command: MotionCommand, num_envs: int, device: torch.device) -> torch.Tensor:
+    region_ids = getattr(command, "destination_region_id", None)
+    if region_ids is None:
+        return torch.full((num_envs,), -1, dtype=torch.long, device=device)
+    return region_ids
+
+
+def _write_metric(command: MotionCommand, name: str, value: torch.Tensor) -> None:
+    """In-place write so Isaac Lab's cached metric tensor actually updates."""
+    if not hasattr(command, "metrics"):
+        return
+    buf = command.metrics.get(name)
+    if buf is None or buf.shape != value.shape:
+        command.metrics[name] = value.detach().clone()
+        return
+    buf.copy_(value.to(device=buf.device, dtype=buf.dtype))
+
+
+def ball_type_launch_alignment(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std_height_step: float = DEFAULT_HEIGHT_STD_STEP,
+    std_height_hand: float = DEFAULT_HEIGHT_STD_HAND,
+    std_height_jump: float = DEFAULT_HEIGHT_STD_JUMP,
+    velocity_threshold: float = 0.5,
+    horizontal_force_threshold: float = 0.0,
+    ball_sensor_name: str = "soccer_ball_contact",
+    foot_cfg: SceneEntityCfg | None = None,
+    max_flight_s: float = 2.0,
+    window_steps: int = 5,
+    penalty_scale: float = 1.0,
+) -> torch.Tensor:
+    """Dense post-contact height match for all six keeper styles.
+
+    Predicted crossing height (ballistic, clamped to the ground so rollers
+    are not punished by free-flight drop) is scored against that env's
+    catch window:
+
+    * inside the window: Gaussian toward the aim center (match in [0, 1])
+    * above ``z_max`` or below ``z_min``: symmetric penalty saturating at 1
+
+    Step / hand / jump each have their own σ. XY aim stays in
+    ``ball_velocity_direction_alignment``; this term is height only.
+    """
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    soccer_ball = env.scene["soccer_ball"]
+    vel = soccer_ball.data.root_lin_vel_w
+
+    dest = command.target_destination_pos
+    origin = command.initial_target_point_pos
+    region_ids = _command_region_ids(command, env.num_envs, env.device)
+    family = resolve_loft_family(region_ids, dest[:, 2])
+    std_h = style_height_std(
+        region_ids, dest[:, 2], std_height_step, std_height_hand, std_height_jump
+    )
+    region_set = str(getattr(command, "destination_region_set", "train"))
+    z_min, z_max = region_height_bounds(region_ids, dest[:, 2], region_set)
+
+    timer_name = f"_{command_name}_type_launch_timer"
+    timer = _open_correct_foot_timer(
+        env,
+        command,
+        timer_name,
+        ball_sensor_name,
+        horizontal_force_threshold,
+        foot_cfg,
+        window_steps=window_steps,
+    )
+
+    delta_xy = dest[:, :2] - origin[:, :2]
+    range_xy = torch.norm(delta_xy, dim=-1)
+    dir_xy = delta_xy / range_xy.clamp(min=1e-6).unsqueeze(-1)
+    v_along = (vel[:, :2] * dir_xy).sum(dim=-1)
+    closing = torch.clamp(v_along, min=float(velocity_threshold))
+    flight_t = torch.clamp(range_xy / closing, max=float(max_flight_s))
+    z_ballistic = origin[:, 2] + vel[:, 2] * flight_t - 0.5 * GRAVITY_Z * flight_t * flight_t
+    # Ground rollers stay near the ball radius; do not treat 0.5 g t^2 drop as
+    # a negative crossing height.
+    z_pred = torch.maximum(z_ballistic, origin[:, 2])
+
+    height_err = z_pred - dest[:, 2]
+    sigma = std_h.clamp(min=1e-6)
+    phi = height_err / sigma
+    match = torch.exp(-(phi * phi))
+    too_low = torch.clamp(z_min - z_pred, min=0.0)
+    too_high = torch.clamp(z_pred - z_max, min=0.0)
+    outside = too_low + too_high
+    penalty = torch.tanh(outside / sigma)
+
+    speed_ok = (v_along > float(velocity_threshold)) & (range_xy > 1e-3)
+    active = (timer > 0) & speed_ok
+
+    reward = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+    if torch.any(active):
+        reward[active] = (match[active] - float(penalty_scale) * penalty[active]).to(reward.dtype)
+
+    if torch.any(active):
+        err_mean = height_err[active].abs().mean()
+        bias_mean = height_err[active].mean()
+        pen_mean = penalty[active].mean()
+    else:
+        err_mean = height_err.new_zeros(())
+        bias_mean = height_err.new_zeros(())
+        pen_mean = height_err.new_zeros(())
+
+    def _broadcast(scalar: torch.Tensor) -> torch.Tensor:
+        out = height_err.new_empty(env.num_envs)
+        out[:] = scalar
+        return out
+
+    _write_metric(command, "ball_type_pred_height_err", _broadcast(err_mean))
+    _write_metric(command, "ball_type_pred_height_bias", _broadcast(bias_mean))
+    _write_metric(command, "ball_type_height_penalty", _broadcast(pen_mean))
+    _write_metric(command, "ball_type_height_active", active.to(dtype=torch.float32))
+    _write_metric(command, "ball_type_step_frac", (family == LOFT_FAMILY_STEP).to(dtype=torch.float32))
+    # Keep the old tag so existing TensorBoard layouts still plot something.
+    _write_metric(command, "ball_type_loft_active", active.to(dtype=torch.float32))
+
+    timer = torch.where(timer > 0, timer - 1, timer)
+    setattr(env, timer_name, timer)
+    return reward
+
+
 def ball_z_speed_penalty_reward(env: ManagerBasedRLEnv, command_name: str, std: float, velocity_threshold: float = 0.1,
     ) -> torch.Tensor:
     """Penalize excessive vertical ball speed in a short post-activation window."""
@@ -506,6 +672,133 @@ def ball_z_speed_penalty_reward(env: ManagerBasedRLEnv, command_name: str, std: 
     setattr(env, timer_name, timer)
     setattr(env, prev_name, valid_mask.to(dtype=torch.bool))
     # print("ball_z_speed_penalty_reward:", reward)
+    return reward
+
+
+def ball_plane_crossing_alignment(
+    env: ManagerBasedRLEnv,
+    command_name: str = "motion",
+    std_lateral: float = DEFAULT_LATERAL_STD,
+    std_height_step: float = DEFAULT_HEIGHT_STD_STEP,
+    std_height_hand: float = DEFAULT_HEIGHT_STD_HAND,
+    std_height_jump: float = DEFAULT_HEIGHT_STD_JUMP,
+    ball_sensor_name: str = "soccer_ball_contact",
+    horizontal_force_threshold: float = 10.0,
+) -> torch.Tensor:
+    """One-shot reward for (lateral, height) error when the ball crosses the aim plane.
+
+    The keeper replay classifies a serve by the (y, z) where the ball crosses the
+    keeper plane. In this env that plane is ``target_destination_pos[:, 1]``
+    (depth along -y). The crossing (x, z) is interpolated and scored against
+    the commanded window center with a 2-D Gaussian:
+
+        exp(-(dx / std_lateral)^2 - (dz / std_h_style)^2)
+
+    Height σ is per style (step / hand / jump), about half a catch window and
+    tight enough that the three bands do not overlap. Awarded once per
+    episode, and only after a kick contact so a slow roll cannot collect it.
+    """
+    command: MotionCommand = env.command_manager.get_term(command_name)
+    soccer_ball = env.scene["soccer_ball"]
+    env_origins = getattr(env.scene, "env_origins", None)
+    ball_world = soccer_ball.data.root_pos_w
+    ball_local = ball_world - env_origins if env_origins is not None else ball_world
+
+    plane_y = command.target_destination_pos[:, 1]
+    target_x = command.target_destination_pos[:, 0]
+    target_z = command.target_destination_pos[:, 2]
+    region_ids = _command_region_ids(command, env.num_envs, env.device)
+    std_h = style_height_std(
+        region_ids, target_z, std_height_step, std_height_hand, std_height_jump
+    )
+    region_set = str(getattr(command, "destination_region_set", "train"))
+    z_min, z_max = region_height_bounds(region_ids, target_z, region_set)
+
+    prefix = f"_{command_name}_plane_cross"
+    prev_name = f"{prefix}_prev_pos"
+    awarded_name = f"{prefix}_awarded"
+    lat_name = f"{prefix}_lat_err"
+    h_name = f"{prefix}_h_err"
+
+    def _get_buf(name: str, dim: int, dtype: torch.dtype, fill: float | bool) -> torch.Tensor:
+        buf = getattr(env, name, None)
+        if buf is None or buf.shape[0] != env.num_envs:
+            shape = (env.num_envs,) if dim == 1 else (env.num_envs, dim)
+            buf = torch.full(shape, fill, dtype=dtype, device=env.device)
+            setattr(env, name, buf)
+            return buf
+        buf = buf.to(device=env.device, dtype=dtype)
+        setattr(env, name, buf)
+        return buf
+
+    prev = _get_buf(prev_name, 3, torch.float32, 0.0)
+    awarded = _get_buf(awarded_name, 1, torch.bool, False)
+    lat_err = _get_buf(lat_name, 1, torch.float32, 0.0)
+    h_err = _get_buf(h_name, 1, torch.float32, 0.0)
+
+    step_buf = getattr(env, "episode_length_buf", None)
+    if step_buf is not None:
+        first = step_buf == 0
+        if torch.any(first):
+            awarded[first] = False
+            lat_err[first] = 0.0
+            h_err[first] = 0.0
+            prev[first] = ball_local[first]
+
+    tracker = _get_kick_tracker(command)
+    tracker.detect(command, ball_sensor_name, horizontal_force_threshold)
+    kicked = tracker.get_contact_awarded()
+
+    prev_y = prev[:, 1]
+    curr_y = ball_local[:, 1]
+    # Origin (robot) is at y≈0; the plane is typically at negative y. Count
+    # only the first crossing from the robot side through the destination plane.
+    origin_side = (prev_y - plane_y) * (0.0 - plane_y) > 0.0
+    sign_change = (prev_y - plane_y) * (curr_y - plane_y) <= 0.0
+    moved = (curr_y - prev_y).abs() > 1e-8
+    crossed = (~awarded) & kicked & origin_side & sign_change & moved
+
+    reward = torch.zeros(env.num_envs, device=env.device, dtype=torch.float32)
+    if torch.any(crossed):
+        dy = curr_y - prev_y
+        denom = torch.where(dy.abs() < 1e-8, torch.full_like(dy, 1e-8), dy)
+        alpha = ((plane_y - prev_y) / denom).clamp(0.0, 1.0)
+        cross_x = prev[:, 0] + alpha * (ball_local[:, 0] - prev[:, 0])
+        cross_z = prev[:, 2] + alpha * (ball_local[:, 2] - prev[:, 2])
+        dx = cross_x - target_x
+        dz = cross_z - target_z
+        lat_err[crossed] = dx[crossed]
+        h_err[crossed] = dz[crossed]
+        ey = dx[crossed] / max(float(std_lateral), 1e-6)
+        ez = dz[crossed] / std_h[crossed].clamp(min=1e-6)
+        reward[crossed] = torch.exp(-(ey * ey + ez * ez))
+        awarded[crossed] = True
+
+    prev[:] = ball_local
+
+    cross_z = target_z + h_err
+    in_window = awarded & (cross_z >= z_min) & (cross_z <= z_max)
+    hit = awarded & (lat_err.abs() <= float(std_lateral)) & in_window
+    _write_metric(command, "ball_plane_cross_rate", awarded.to(dtype=torch.float32))
+    _write_metric(command, "ball_plane_hit_rate", hit.to(dtype=torch.float32))
+    if torch.any(awarded):
+        lat_mean = lat_err[awarded].abs().mean()
+        h_mean = h_err[awarded].abs().mean()
+        h_bias = h_err[awarded].mean()
+    else:
+        lat_mean = h_err.new_zeros(())
+        h_mean = h_err.new_zeros(())
+        h_bias = h_err.new_zeros(())
+
+    def _broadcast(scalar: torch.Tensor) -> torch.Tensor:
+        out = h_err.new_empty(env.num_envs)
+        out[:] = scalar
+        return out
+
+    _write_metric(command, "ball_plane_lateral_err", _broadcast(lat_mean))
+    _write_metric(command, "ball_plane_height_err", _broadcast(h_mean))
+    _write_metric(command, "ball_plane_height_bias", _broadcast(h_bias))
+
     return reward
 
 

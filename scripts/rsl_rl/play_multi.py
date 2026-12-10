@@ -24,6 +24,73 @@ parser.add_argument("--motion_path", type=str, default=None, help="The path to t
 
 parser.add_argument("--export_motion_name", type=str, default=None, help="Select one motion for exporter (required when --motion_file is used).")
 
+# Destination (post-kick target) sampling overrides for visualization / eval.
+parser.add_argument(
+    "--destination_sample_mode",
+    type=str,
+    default=None,
+    choices=("rectangle", "goalkeeper_regions"),
+    help="Override target-destination sampling: goalkeeper_regions (6 catch windows) or rectangle (legacy).",
+)
+parser.add_argument(
+    "--destination_region_set",
+    type=str,
+    default=None,
+    choices=("train", "eval"),
+    help="Which goalkeeper range set to use: train (replay windows) or eval (evalw/evalh).",
+)
+parser.add_argument("--destination_depth", type=float, default=None, help="Keeper-plane / goal-line depth along y (default -5.0).")
+parser.add_argument(
+    "--destination_depth_jitter",
+    type=float,
+    default=None,
+    help="Half-range of uniform jitter applied to the goal-line depth y (default 0.0).",
+)
+parser.add_argument(
+    "--destination_center_jitter",
+    type=float,
+    default=None,
+    help="Fraction of half a window used as jitter on the commanded catch-window center (default 0 = exact center).",
+)
+parser.add_argument(
+    "--destination_flip_lateral",
+    action="store_true",
+    default=False,
+    help="Mirror the lateral (x) axis when sampling goalkeeper regions.",
+)
+parser.add_argument(
+    "--destination_style_ids",
+    type=str,
+    default=None,
+    help="Comma-separated style/region ids to sample aims from (e.g. '0,1' for hand-only). Default: the env cfg's destination_style_ids.",
+)
+
+# Ball-trajectory recording for keeper replay/training.
+parser.add_argument(
+    "--record_trajectories",
+    action="store_true",
+    default=False,
+    help="Record per-frame ball trajectories from the Isaac Lab play env to npz files for keeper training.",
+)
+parser.add_argument(
+    "--record_trajectory_dir",
+    type=str,
+    default=None,
+    help="Directory for trajectory npz files (default: <ckpt-dir>/trajectories).",
+)
+parser.add_argument(
+    "--record_max_episodes",
+    type=int,
+    default=500,
+    help="Stop the play loop after this many trajectory files have been written.",
+)
+parser.add_argument(
+    "--record_region_choices",
+    type=str,
+    default="0,1",
+    help="Comma-separated region ids to KEEP (others are discarded). Default '0,1' = hand only.",
+)
+
 # append RSL-RL cli arguments
 cli_args.add_rsl_rl_args(parser)
 # append AppLauncher cli args
@@ -110,6 +177,36 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.scene.soccer_ball_contact.debug_vis = False
     if hasattr(env_cfg, "commands") and hasattr(env_cfg.commands, "motion"):
         env_cfg.commands.motion.debug_vis = False
+
+    # Apply destination-sampling overrides from the CLI (same as train_multi.py).
+    motion_cfg = env_cfg.commands.motion
+    if args_cli.destination_sample_mode is not None:
+        motion_cfg.destination_sample_mode = args_cli.destination_sample_mode
+    if args_cli.destination_region_set is not None:
+        motion_cfg.destination_region_set = args_cli.destination_region_set
+    if args_cli.destination_depth is not None:
+        motion_cfg.destination_depth = args_cli.destination_depth
+    if args_cli.destination_depth_jitter is not None:
+        motion_cfg.destination_depth_jitter = args_cli.destination_depth_jitter
+    if args_cli.destination_center_jitter is not None:
+        motion_cfg.destination_center_jitter = args_cli.destination_center_jitter
+    if args_cli.destination_flip_lateral:
+        motion_cfg.destination_flip_lateral = True
+    if args_cli.destination_style_ids is not None:
+        ids = tuple(int(s) for s in args_cli.destination_style_ids.split(",") if s.strip() != "")
+        if not ids:
+            raise ValueError("--destination_style_ids must list at least one id (0..5)")
+        motion_cfg.destination_style_ids = ids
+    print(
+        "[INFO] Destination sampling: "
+        f"mode={motion_cfg.destination_sample_mode} "
+        f"region_set={motion_cfg.destination_region_set} "
+        f"depth={motion_cfg.destination_depth} "
+        f"depth_jitter={motion_cfg.destination_depth_jitter} "
+        f"center_jitter={getattr(motion_cfg, 'destination_center_jitter', 0.0)} "
+        f"flip_lateral={motion_cfg.destination_flip_lateral} "
+        f"style_ids={tuple(motion_cfg.destination_style_ids)}"
+    )
 
     # specify directory for logging experiments
     log_root_path = os.path.join("logs", "rsl_rl", agent_cfg.experiment_name)
@@ -255,6 +352,70 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     # breakpoint()
     obs, _ = env.get_observations()
     timestep = 0
+
+    # --- Ball-trajectory recording setup (Isaac Lab env) ---
+    do_record = bool(args_cli.record_trajectories)
+    if do_record:
+        import numpy as np
+        unwrapped = env.unwrapped
+        ball_entity = unwrapped.scene["soccer_ball"]
+        cmd_term = unwrapped.command_manager.get_term("motion")
+        env_origins = unwrapped.scene.env_origins
+        num_envs_rec = int(unwrapped.num_envs)
+        # Control-step dt (seconds per env.step()).
+        try:
+            control_dt = float(unwrapped.step_dt)
+        except AttributeError:
+            control_dt = float(env_cfg.decimation) * float(env_cfg.sim.dt)
+        record_dir = pathlib.Path(args_cli.record_trajectory_dir) if args_cli.record_trajectory_dir else pathlib.Path(log_dir) / "trajectories"
+        record_dir.mkdir(parents=True, exist_ok=True)
+        region_filter = {int(s) for s in args_cli.record_region_choices.split(",") if s.strip() != ""}
+        max_save = int(args_cli.record_max_episodes)
+        print(
+            "[INFO] Trajectory recording: "
+            f"dir={record_dir} max_episodes={max_save} keep_regions={sorted(region_filter)} control_dt={control_dt:.4f}s"
+        )
+        # Per-env buffers (local frame: world - env_origins).
+        buf_pos: list[list[np.ndarray]] = [[] for _ in range(num_envs_rec)]
+        buf_vel: list[list[np.ndarray]] = [[] for _ in range(num_envs_rec)]
+        buf_meta: list[dict | None] = [None] * num_envs_rec
+        prev_ball_world = ball_entity.data.root_pos_w.clone()
+        saved_count = 0
+        # crossing detection state (per env).
+        prev_ball_local_y = (ball_entity.data.root_pos_w - env_origins)[:, 1].clone()
+        crossing_seen = torch.zeros(num_envs_rec, dtype=torch.bool, device=unwrapped.device)
+
+        def _finalize(env_id: int, out_dir: pathlib.Path, idx: int) -> int:
+            meta = buf_meta[env_id]
+            frames = buf_pos[env_id]
+            if meta is None or len(frames) < 2:
+                buf_pos[env_id] = []
+                buf_vel[env_id] = []
+                buf_meta[env_id] = None
+                return idx
+            if meta["region"] not in region_filter:
+                buf_pos[env_id] = []
+                buf_vel[env_id] = []
+                buf_meta[env_id] = None
+                return idx
+            path = out_dir / f"serve_{idx:05d}.npz"
+            np.savez(
+                path,
+                ball_pos_local=np.stack(frames, axis=0),
+                ball_vel_local=np.stack(buf_vel[env_id], axis=0),
+                dt=np.array(control_dt, dtype=np.float64),
+                goal_local=meta["goal"],
+                goal_region=np.array(meta["region"], dtype=np.int64),
+                spawn_ball_local=meta["spawn"],
+                crossing_xyz_local=meta["crossing_xyz"],
+                crossing_time=np.array(meta["crossing_time"], dtype=np.float64),
+                env_id=np.array(env_id, dtype=np.int64),
+            )
+            buf_pos[env_id] = []
+            buf_vel[env_id] = []
+            buf_meta[env_id] = None
+            return idx + 1
+
     # simulate environment
     while simulation_app.is_running():
         # run everything in inference mode
@@ -263,6 +424,69 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
             actions = policy(obs)
             # env stepping
             obs, _, _, _ = env.step(actions)
+
+        if do_record:
+            ball_world = ball_entity.data.root_pos_w
+            ball_vel_world = ball_entity.data.root_lin_vel_w
+            ball_local = ball_world - env_origins
+            cur_local_y = ball_local[:, 1]
+            dest_y = cmd_term.target_destination_pos[:, 1]
+            # Reset detection: ball teleports between consecutive control steps.
+            moved = (ball_world - prev_ball_world).norm(dim=-1)
+            reset_mask = moved > 0.5
+            # Crossing detection (sign change of (ball_y - dest_y)) for the current step.
+            prev_sign = (prev_ball_local_y - dest_y) > 0.0
+            curr_sign = (cur_local_y - dest_y) > 0.0
+            crossed = (~crossing_seen) & (~prev_sign) & curr_sign & ((cur_local_y - prev_ball_local_y).abs() > 1e-8)
+            # Per-env finalize / append (only iterate envs that reset or crossed for crossing meta).
+            reset_idx = torch.nonzero(reset_mask, as_tuple=False).flatten().tolist()
+            for i in reset_idx:
+                saved_count = _finalize(i, record_dir, saved_count)
+                crossing_seen[i] = False
+            crossed_idx = torch.nonzero(crossed, as_tuple=False).flatten().tolist()
+            # Snapshot current state once for append.
+            ball_local_np = ball_local.detach().cpu().numpy()
+            ball_vel_local_np = ball_vel_world.detach().cpu().numpy()
+            region_ids = cmd_term.destination_region_id.detach().cpu().tolist()
+            goal_local = cmd_term.target_destination_pos.detach().cpu().numpy()
+            spawn_local = cmd_term.soccer_ball_pos.detach().cpu().numpy()
+            for i in crossed_idx:
+                if buf_meta[i] is None:
+                    continue
+                # Interpolate crossing point at the keeper plane (local frame).
+                py = float(prev_ball_local_y[i].item())
+                cy = float(cur_local_y[i].item())
+                dy = cy - py
+                denom = dy if abs(dy) > 1e-8 else 1e-8
+                alpha = (float(dest_y[i].item()) - py) / denom
+                alpha = max(0.0, min(1.0, alpha))
+                # Use prev/cur ball local positions captured this step.
+                pprev = prev_ball_world[i].detach().cpu().numpy() - env_origins[i].detach().cpu().numpy()
+                pcurr = ball_local_np[i]
+                cx = pprev[0] + alpha * (pcurr[0] - pprev[0])
+                cz = pprev[2] + alpha * (pcurr[2] - pprev[2])
+                buf_meta[i]["crossing_xyz"] = np.array([cx, float(dest_y[i].item()), cz], dtype=np.float64)
+                buf_meta[i]["crossing_time"] = float(len(buf_pos[i])) * control_dt
+                crossing_seen[i] = True
+            # Append current frame to every env buffer.
+            for i in range(num_envs_rec):
+                buf_pos[i].append(ball_local_np[i].copy())
+                buf_vel[i].append(ball_vel_local_np[i].copy())
+                if buf_meta[i] is None:
+                    buf_meta[i] = {
+                        "region": int(region_ids[i]),
+                        "goal": goal_local[i].copy(),
+                        "spawn": spawn_local[i].copy(),
+                        "crossing_xyz": np.full(3, np.nan, dtype=np.float64),
+                        "crossing_time": float("nan"),
+                    }
+                    crossing_seen[i] = False
+            prev_ball_world = ball_world.clone()
+            prev_ball_local_y = cur_local_y.clone()
+            if saved_count >= max_save:
+                print(f"[INFO] Reached record_max_episodes={max_save}. Stopping play loop.")
+                break
+
         if args_cli.video:
             timestep += 1
             # Exit the play loop after recording one video

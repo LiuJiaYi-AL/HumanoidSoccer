@@ -6,7 +6,7 @@ from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.sensors import ContactSensorCfg
-from isaaclab.utils import configclass
+from isaaclab.utils.configclass import configclass
 from isaaclab.markers import VisualizationMarkersCfg
 
 from soccer.assets import ASSET_DIR
@@ -201,11 +201,20 @@ class G1FlatProximityEnvCfg(G1FlatMotionEnvCfg):
             ],
         )
 
+        # Fixed ball spawn: always 1 m directly in front of the robot start
+        # (kicker faces -y). Disables kick-contact / arc / radius jitter so
+        # early skill acquisition does not also fight positional generalization.
+        self.commands.motion.ball_fixed_local_xy = (0.0, -1.0)
         self.commands.motion.curve_offset_range = {
-            "radius": (-0.25, 0.25),
-            "arc_angle": math.pi / 9,
+            "radius": (0.0, 0.0),
+            "arc_angle": 0.0,
             "height": SOCCER_BALL_RADIUS,
         }
+        # Place the ball a bit further along the kick direction than the ankle
+        # link origin so the foot strikes it with the toe/instep (the ankle
+        # origin trails the toe by ~0.085m; add ~half ball radius on top).
+        # Unused while ball_fixed_local_xy is set; kept for kick-contact mode.
+        self.commands.motion.ball_forward_offset = 0.15
 
 
         self.rewards.foot_distance = RewTerm(
@@ -330,6 +339,17 @@ class G1FlatKickEnvCfg(G1FlatProximityEnvCfg):
     def __post_init__(self):
         super().__post_init__()
 
+        # Feed keeper catch windows instead of the legacy single rectangle
+        # around (0, -5, 0.11). Curriculum: hand + step first (omit jump
+        # 2/3); stay on the reachable ~5 m plane. A farther plane (e.g. 11.7 m)
+        # and jump windows are later steps.
+        self.commands.motion.destination_sample_mode = "goalkeeper_regions"
+        self.commands.motion.destination_region_set = "train"
+        self.commands.motion.destination_depth = -5.0
+        self.commands.motion.destination_center_jitter = 0.0
+        # 0/1 = lefthand/righthand, 4/5 = leftstep/rightstep.
+        self.commands.motion.destination_style_ids = (0, 1, 4, 5)
+
         self.rewards.target_point_contact = RewTerm(
             func=mdp.target_point_contact,
             weight=50.0,
@@ -352,13 +372,15 @@ class G1FlatKickEnvCfg(G1FlatProximityEnvCfg):
             },
         )
 
-        
+
         self.rewards.ball_velocity_direction_alignment = RewTerm(
             func=mdp.ball_velocity_direction_alignment,
-            weight=30.0,
+            weight=50.0,
             params={
                 "command_name": "motion",
-                "std": 0.8,
+                # 15° was already ~0.9 of the reward at std=0.8, so aim had no
+                # gradient. std=0.35 rad leaves 15° near 0.6 and 8° near 0.85.
+                "std": 0.35,
                 "velocity_threshold": 0.5,
                 "ball_sensor_name": "soccer_ball_contact",
                 "horizontal_force_threshold": 10,
@@ -368,11 +390,12 @@ class G1FlatKickEnvCfg(G1FlatProximityEnvCfg):
 
         self.rewards.ball_speed_reward = RewTerm(
             func=mdp.ball_speed_reward,
-            weight=10.0,
+            weight=20.0,
             params={
                 "command_name": "motion",
-                # "target_speed": 4.0,
-                "std": 1.2,
+                # Keep a push toward ~6 m/s, but below the aim terms so a fast
+                # offline kick is not worth more than a slower accurate one.
+                "std": 4.0,
                 "velocity_threshold": 0.5,
                 "ball_sensor_name": "soccer_ball_contact",
                 "horizontal_force_threshold": 10,
@@ -387,6 +410,40 @@ class G1FlatKickEnvCfg(G1FlatProximityEnvCfg):
                 "command_name": "motion",
                 "std": 3,
                 "velocity_threshold": 0.5,
+            },
+        )
+
+        # Per-style height: hand+step (and jump when enabled) get a dense match
+        # toward the aim center, plus a penalty outside [z_min, z_max]. Cross
+        # rate is saturated and height_bias is high, so tighten height σ first;
+        # leave lateral wide for now.
+        self.rewards.ball_type_launch_alignment = RewTerm(
+            func=mdp.ball_type_launch_alignment,
+            weight=30.0,
+            params={
+                "command_name": "motion",
+                "std_height_step": 0.28,
+                "std_height_hand": 0.35,
+                "std_height_jump": 0.35,
+                "window_steps": 15,
+                "velocity_threshold": 0.5,
+                "ball_sensor_name": "soccer_ball_contact",
+                "horizontal_force_threshold": 10,
+                "foot_cfg": self.foot_cfg,
+            },
+        )
+
+        self.rewards.ball_plane_crossing_alignment = RewTerm(
+            func=mdp.ball_plane_crossing_alignment,
+            weight=80.0,
+            params={
+                "command_name": "motion",
+                "std_lateral": 0.80,
+                "std_height_step": 0.28,
+                "std_height_hand": 0.35,
+                "std_height_jump": 0.35,
+                "ball_sensor_name": "soccer_ball_contact",
+                "horizontal_force_threshold": 10,
             },
         )
 

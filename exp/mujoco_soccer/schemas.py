@@ -15,6 +15,11 @@ class ExperimentConfig:
     ball_lateral_range: tuple[float, float]
     goal: tuple[float, float]
     goal_width: float
+    goal_sample_mode: str
+    goal_region_set: str
+    goal_region_jitter: float
+    goal_region_flip_y: bool
+    goal_region_choices: tuple[int, ...] | None
     enable_ball_vel: bool
     ball_speed_range: tuple[float, float]
     motion_path: Path
@@ -33,6 +38,11 @@ class ExperimentConfig:
     rnn_num_layers: int
     rnn_hidden_dim: int
     ball_spawn_max_attempts: int
+    record: str | None
+    record_fps: float
+    record_width: int
+    record_height: int
+    trajectory_dir: Path | None
 
 
 @dataclasses.dataclass
@@ -59,6 +69,7 @@ class SpawnState:
     ball_vel_world: np.ndarray
     goal_world: np.ndarray
     goal_normal: np.ndarray
+    goal_region: int
     motion: MotionClip
     motion_error: float
     translation: np.ndarray
@@ -78,6 +89,8 @@ class TrialResult:
     ball_y: float
     goal_x: float
     goal_y: float
+    goal_z: float
+    goal_region: int
     selected_motion_error: float
     spawn_attempts: int
     success: bool
